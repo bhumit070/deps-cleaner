@@ -1,0 +1,90 @@
+name: Release
+
+# Builds binaries for every platform and publishes them as a new GitHub release
+# (patch version bump) whenever code changes land on the default branch.
+# install.sh / install.ps1 download from the latest release, so new installs
+# get the new binary immediately.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "cmd/config/**"
+      - "Makefile"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (e.g. 0.1.0). Leave empty to bump the patch version."
+        required: false
+
+permissions:
+  contents: write
+
+# Never run two releases at once, or both could pick the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # needed for tags
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Determine next version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            next="$INPUT_VERSION"
+          else
+            latest=$(git tag --list --sort=-v:refname | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+            latest=${latest:-0.0.0}
+            prefix=""
+            [[ "$latest" == v* ]] && prefix="v"
+            IFS=. read -r major minor patch <<<"${latest#v}"
+            next="${prefix}${major}.${minor}.$((patch + 1))"
+          fi
+          if git rev-parse -q --verify "refs/tags/$next" >/dev/null; then
+            echo "::error::tag $next already exists"
+            exit 1
+          fi
+          echo "Releasing $next"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Build binaries
+        run: make build_all VERSION="${{ steps.version.outputs.tag }}"
+
+      - name: Smoke test
+        run: ./bin/deps-cleaner-linux-amd64 --version | grep -F "${{ steps.version.outputs.tag }}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          cd bin
+          sha256sum deps-cleaner-* > checksums.txt
+          gh release create "$TAG" deps-cleaner-* checksums.txt \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest

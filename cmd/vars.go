@@ -1,10 +1,15 @@
 package cmd
 
+// version can be set at build time:
+//
+//	go build -ldflags "-X github.com/bhumit070/deps-cleaner/cmd.version=1.2.3"
+// Release builds set it from the git tag (see .github/workflows/release.yml).
+var version = "dev"
+
 var remoteConfigURL string = "https://raw.githubusercontent.com/bhumit070/deps-cleaner/refs/heads/main/cmd/config/config.json"
 
 var skipConfirmation bool = false
 var isDryRun bool = false
-var updateConfig string
 
 type Config struct {
 	Deps            map[string]bool `json:"deps"`

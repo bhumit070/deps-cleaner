@@ -1,48 +1,58 @@
 package cmd
 
 import (
+	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
-	"strings"
+	"time"
 
 	"github.com/manifoldco/promptui"
 	"github.com/schollz/progressbar/v3"
 )
 
+//go:embed config/config.json
+var defaultConfigJSON []byte
+
 func findAllChildDirs(rootDir string) []string {
 	var dirs []string
 
-	if isReadAndWriteAccessGranted := checkReadAndWriteAccess(rootDir); !isReadAndWriteAccessGranted {
+	if !checkReadAndWriteAccess(rootDir) {
 		printError("Read & Write access is not available at " + rootDir)
 	}
 
 	err := filepath.Walk(rootDir, func(fsPath string, info os.FileInfo, err error) error {
-
 		if info == nil {
 			return nil
 		}
 
-		name := info.Name()
-		if config.Ignore[name] || config.Deps[name] || config.Ignore[fsPath] {
-			return fs.SkipDir
-		}
-
-		if isReadAndWriteAccessGranted := checkReadAndWriteAccess(fsPath); !isReadAndWriteAccessGranted {
+		// Only directories are interesting. Returning fs.SkipDir for a file
+		// would skip all of its remaining siblings, so never do that.
+		if !info.IsDir() {
 			return nil
 		}
 
 		if err != nil {
-			return err
+			// Unreadable directory: skip it instead of aborting the whole walk.
+			return fs.SkipDir
 		}
 
-		if info.IsDir() {
-			dirs = append(dirs, fsPath)
+		if fsPath != rootDir {
+			name := info.Name()
+			if config.Ignore[name] || config.Deps[name] || config.Ignore[fsPath] {
+				return fs.SkipDir
+			}
 		}
+
+		if !checkReadAndWriteAccess(fsPath) {
+			return fs.SkipDir
+		}
+
+		dirs = append(dirs, fsPath)
 		return nil
 	})
 
@@ -53,141 +63,120 @@ func findAllChildDirs(rootDir string) []string {
 	return dirs
 }
 
+// validatePath returns the (resolved) path and whether it is valid.
+// With checkExistenceOnly, a missing path is reported as invalid instead of
+// exiting. With checkDirOnly, the path must be a directory.
 func validatePath(filePath string, checkExistenceOnly bool, checkDirOnly bool) (string, bool) {
-
-	if checkDirOnly {
-		if filePath == "." {
-			dirPath, errInGettingCWD := os.Getwd()
-
-			if errInGettingCWD != nil {
-				printError(errInGettingCWD.Error())
-			}
-
-			filePath = dirPath
+	if checkDirOnly && filePath == "." {
+		dirPath, err := os.Getwd()
+		if err != nil {
+			printError(err.Error())
 		}
+		filePath = dirPath
 	}
 
-	stats, errorInStats := os.Stat(filePath)
-
-	if errorInStats != nil {
-
-		if checkExistenceOnly {
-			if os.IsNotExist(errorInStats) {
-				return "", false
-			}
+	stats, err := os.Stat(filePath)
+	if err != nil {
+		if checkExistenceOnly && os.IsNotExist(err) {
+			return filePath, false
 		}
-
-		printError(errorInStats.Error())
+		printError(err.Error())
 	}
 
-	if checkDirOnly {
-
-		if stats.IsDir() == false {
-			return filePath, true
-		}
+	if checkDirOnly && !stats.IsDir() {
+		return filePath, false
 	}
 
 	return filePath, true
 }
 
+// printError prints the message and exits with a non-zero status.
 func printError(message string) {
+	fmt.Fprintln(os.Stderr, message)
+	os.Exit(1)
+}
+
+// exitWithMessage prints an informational message and exits successfully.
+func exitWithMessage(message string) {
 	fmt.Println(message)
 	os.Exit(0)
 }
 
 func promptForConfirmation(label string) {
-
-	label += " (y/N): "
-
 	prompt := promptui.Prompt{
 		Label:     label,
-		Default:   "n",
 		IsConfirm: true,
 	}
 
-	result, err := prompt.Run()
-
-	result = strings.ToLower(result)
-
-	if err != nil {
+	if _, err := prompt.Run(); err != nil {
+		if errors.Is(err, promptui.ErrAbort) || errors.Is(err, promptui.ErrInterrupt) {
+			exitWithMessage("Aborted.")
+		}
 		printError(err.Error())
-	}
-
-	if result == "n" {
-		os.Exit(0)
 	}
 }
 
 func generateConfigPaths() string {
-	userHomeDir, errorInGettingUserHomeDir := os.UserHomeDir()
-
-	if errorInGettingUserHomeDir != nil {
-		printError(errorInGettingUserHomeDir.Error())
+	userHomeDir, err := os.UserHomeDir()
+	if err != nil {
+		printError(err.Error())
 	}
 
-	configFolder := path.Join(userHomeDir, ".config", "deps-cleaner")
+	configFolder := filepath.Join(userHomeDir, ".config", "deps-cleaner")
 
-	_, isValid := validatePath(configFolder, true, true)
-
-	if !isValid {
-		errorInCreatingConfigFolder := os.MkdirAll(configFolder, os.ModePerm)
-		if errorInCreatingConfigFolder != nil {
-			printError(errorInGettingUserHomeDir.Error())
+	if _, isValid := validatePath(configFolder, true, true); !isValid {
+		if err := os.MkdirAll(configFolder, os.ModePerm); err != nil {
+			printError(err.Error())
 		}
-		isValid = true
 	}
 
-	configFilePath := path.Join(configFolder, "config.json")
-
-	return configFilePath
+	return filepath.Join(configFolder, "config.json")
 }
 
 func loadConfigFiles() {
-
 	configFilePath := generateConfigPaths()
 
-	_, isValid := validatePath(configFilePath, true, false)
-
-	if !isValid {
-		downloadConfigFile(remoteConfigURL, configFilePath)
+	if _, isValid := validatePath(configFilePath, true, false); !isValid {
+		if err := downloadConfigFile(remoteConfigURL, configFilePath); err != nil {
+			// Offline or remote unavailable: fall back to the bundled defaults.
+			if err := os.WriteFile(configFilePath, defaultConfigJSON, 0o644); err != nil {
+				printError("Failed to write default config: " + err.Error())
+			}
+		}
 	}
 
-	file, err := os.Open(configFilePath)
+	data, err := os.ReadFile(configFilePath)
 	if err != nil {
 		printError(err.Error())
-		return
 	}
 
-	defer file.Close()
-
-	decoder := json.NewDecoder(file)
-
-	if err := decoder.Decode(&config); err != nil {
-		printError(err.Error())
+	if err := json.Unmarshal(data, &config); err != nil {
+		printError("Invalid config file " + configFilePath + ": " + err.Error())
 	}
 
+	if config.Deps == nil {
+		config.Deps = map[string]bool{}
+	}
+	if config.Ignore == nil {
+		config.Ignore = map[string]bool{}
+	}
 	if config.RemoteConfigURL == "" {
 		config.RemoteConfigURL = remoteConfigURL
 	}
-
 }
 
-func downloadConfigFile(url, filepath string) error {
+func downloadConfigFile(url, filePath string) error {
 	existingData := make(map[string]interface{})
-	if _, err := os.Stat(filepath); err == nil {
-		file, err := os.Open(filepath)
-		if err != nil {
-			return fmt.Errorf("failed to open existing file: %v", err)
-		}
-		defer file.Close()
-
-		decoder := json.NewDecoder(file)
-		if err := decoder.Decode(&existingData); err != nil {
+	if data, err := os.ReadFile(filePath); err == nil {
+		if err := json.Unmarshal(data, &existingData); err != nil {
 			return fmt.Errorf("failed to decode existing JSON: %v", err)
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to read existing file: %v", err)
 	}
 
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("failed to make GET request: %v", err)
 	}
@@ -198,8 +187,7 @@ func downloadConfigFile(url, filepath string) error {
 	}
 
 	newData := make(map[string]interface{})
-	decoder := json.NewDecoder(resp.Body)
-	if err := decoder.Decode(&newData); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&newData); err != nil {
 		return fmt.Errorf("failed to decode new JSON: %v", err)
 	}
 
@@ -209,21 +197,22 @@ func downloadConfigFile(url, filepath string) error {
 		existingData["remoteConfigURL"] = remoteConfigURL
 	}
 
-	outFile, err := os.Create(filepath)
+	merged, err := json.MarshalIndent(existingData, "", "  ")
 	if err != nil {
-		return fmt.Errorf("failed to create file: %v", err)
+		return fmt.Errorf("failed to encode merged JSON: %v", err)
 	}
-	defer outFile.Close()
 
-	encoder := json.NewEncoder(outFile)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(existingData); err != nil {
+	if err := os.WriteFile(filePath, append(merged, '\n'), 0o644); err != nil {
 		return fmt.Errorf("failed to write merged JSON to file: %v", err)
 	}
 
 	return nil
 }
 
+// mergeMaps merges remote config (src) into local config (dest). New keys are
+// added, but values the user already has are kept, so local customisations
+// survive an update. The exception is an explicit false in the remote config:
+// that retracts an unsafe default and always wins.
 func mergeMaps(dest, src map[string]interface{}) {
 	for key, srcValue := range src {
 		if srcMap, ok := srcValue.(map[string]interface{}); ok {
@@ -232,15 +221,22 @@ func mergeMaps(dest, src map[string]interface{}) {
 			} else {
 				dest[key] = srcMap
 			}
-		} else {
+			continue
+		}
+
+		if b, ok := srcValue.(bool); ok && !b {
+			dest[key] = false
+			continue
+		}
+
+		if _, exists := dest[key]; !exists {
 			dest[key] = srcValue
 		}
 	}
 }
 
-func GenerateProgressBar(barPercentage int, message string) *progressbar.ProgressBar {
-
-	bar := progressbar.NewOptions(barPercentage,
+func GenerateProgressBar(max int, message string) *progressbar.ProgressBar {
+	return progressbar.NewOptions(max,
 		progressbar.OptionEnableColorCodes(true),
 		progressbar.OptionSetWidth(30),
 		progressbar.OptionSetDescription(message),
@@ -252,8 +248,6 @@ func GenerateProgressBar(barPercentage int, message string) *progressbar.Progres
 			BarStart:      "[",
 			BarEnd:        "]",
 		}))
-
-	return bar
 }
 
 func getDirSize(path string) (int64, error) {
@@ -283,23 +277,22 @@ func formatBytes(bytes int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
+// checkReadAndWriteAccess reports whether the directory can be listed and
+// written to. It probes with a uniquely named temp file so it can never
+// clobber a user's own file.
 func checkReadAndWriteAccess(folderPath string) bool {
-	// Check Read Access
 	f, err := os.Open(folderPath)
 	if err != nil {
 		return false
 	}
-	f.Close() // Close immediately
+	f.Close()
 
-	// Check Write Access
-	tempTextFile := path.Join(folderPath, "temp.txt")
-	f, err = os.Create(tempTextFile)
+	tmp, err := os.CreateTemp(folderPath, ".deps-cleaner-*")
 	if err != nil {
 		return false
 	}
-	f.Close() // Close immediately
+	name := tmp.Name()
+	tmp.Close()
 
-	// Cleanup
-	err = os.Remove(tempTextFile)
-	return err == nil
+	return os.Remove(name) == nil
 }
