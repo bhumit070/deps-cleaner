@@ -1,53 +1,96 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Installs deps-cleaner on macOS and Linux.
+#   curl -fsSL https://raw.githubusercontent.com/bhumit070/deps-cleaner/main/install.sh | bash
+set -euo pipefail
 
-shellFile=""
-if [ -n "$($SHELL -c 'echo $ZSH_VERSION')" ]; then
-	shellFile=".zshrc"
-elif [ -n "$($SHELL -c 'echo $BASH_VERSION')" ]; then
-	shellFile=".bashrc"
-else
-	echo "no installation script found for this, please install manually"
-	exit 0
-fi
-
-platform=''
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-	platform="linux-amd64"
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-	if [[ $(sysctl -n machdep.cpu.brand_string) == *"Apple"* ]]; then
-		platform="darwin-arm64"
-	else
-		platform="darwin-amd64"
-	fi
-else
-	echo "platform not supported"
-	exit 0
-fi
-
-platform="deps-cleaner-$platform"
-tagName=$(curl -s https://api.github.com/repos/bhumit070/deps-cleaner/releases/latest | awk -F'"tag_name":' '{print $2}' | awk -F'"' '{print $2}' | xargs)
-downloadableUrl="https://github.com/bhumit070/deps-cleaner/releases/download/$tagName/$platform"
-
-command="export PATH=\$PATH:\$HOME/.deps-cleaner"
-if grep -q "$command" "$HOME/$shellFile"; then
-	echo "already installed."
-	exit 0
-fi
-
-echo "downloading..."
+repo="bhumit070/deps-cleaner"
 installDir="$HOME/.deps-cleaner"
-destinationPath="$installDir/deps-cleaner"
-mkdir -p "$installDir"
-curl -# -L "$downloadableUrl" -o "$destinationPath" && chmod +x "$destinationPath"
+binaryPath="$installDir/deps-cleaner"
 
-echo $command >>"$HOME/$shellFile"
+fail() {
+	echo "error: $*" >&2
+	exit 1
+}
 
-echo "Changes applied. Reload shell now? [y/N]"
-read -r answer
-if [[ "$answer" =~ ^[Yy]$ ]]; then
-	exec "$SHELL" -l
-else
-	echo "You can reload the shell later by running: exec \"\$SHELL\" -l"
+# --- platform -----------------------------------------------------------------
+os="$(uname -s)"
+arch="$(uname -m)"
+
+case "$os" in
+Darwin)
+	os="darwin"
+	# Under Rosetta uname reports x86_64; prefer the native arm64 build.
+	if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+		arch="arm64"
+	fi
+	;;
+Linux) os="linux" ;;
+*) fail "unsupported OS: $os (on Windows use install.ps1)" ;;
+esac
+
+case "$arch" in
+x86_64 | amd64) arch="amd64" ;;
+arm64 | aarch64) arch="arm64" ;;
+*) fail "unsupported architecture: $arch" ;;
+esac
+
+asset="deps-cleaner-$os-$arch"
+downloadUrl="https://github.com/$repo/releases/latest/download/$asset"
+
+# --- shell profile ------------------------------------------------------------
+shellName="$(basename "${SHELL:-}")"
+pathLine="export PATH=\"\$PATH:$installDir\""
+
+case "$shellName" in
+zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+bash)
+	# macOS terminals start login shells, which read .bash_profile, not .bashrc.
+	if [ "$os" = "darwin" ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi
+	;;
+fish)
+	profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+	pathLine="fish_add_path -g \"$installDir\""
+	;;
+*) profile="$HOME/.profile" ;;
+esac
+
+# --- already installed? -------------------------------------------------------
+if [ -x "$binaryPath" ] && [ -f "$profile" ] && grep -qF ".deps-cleaner" "$profile"; then
+	echo "deps-cleaner is already installed at $binaryPath."
+	echo "To reinstall or upgrade, remove $installDir and run this script again."
+	exit 0
 fi
 
-echo "installation completed."
+# --- download -----------------------------------------------------------------
+command -v curl >/dev/null 2>&1 || fail "curl is required"
+
+echo "Downloading $asset..."
+mkdir -p "$installDir"
+tmpFile="$(mktemp "$installDir/.download.XXXXXX")"
+trap 'rm -f "$tmpFile"' EXIT
+
+curl -# -fL "$downloadUrl" -o "$tmpFile" || fail "download failed: $downloadUrl (no $asset build in the latest release?)"
+chmod +x "$tmpFile"
+mv -f "$tmpFile" "$binaryPath"
+trap - EXIT
+
+# --- PATH ---------------------------------------------------------------------
+if ! { [ -f "$profile" ] && grep -qF ".deps-cleaner" "$profile"; }; then
+	mkdir -p "$(dirname "$profile")"
+	printf '\n# deps-cleaner\n%s\n' "$pathLine" >>"$profile"
+	echo "Added $installDir to PATH in $profile"
+fi
+
+echo "Installation completed: $("$binaryPath" --version)"
+
+# When piped from curl, stdin is this script, so ask on the terminal instead.
+if (: </dev/tty) 2>/dev/null; then
+	printf 'Reload shell now? [y/N] ' >/dev/tty
+	answer=""
+	read -r answer </dev/tty || true
+	if [[ "$answer" =~ ^[Yy]$ ]]; then
+		exec "$SHELL" -l </dev/tty
+	fi
+fi
+
+echo "Open a new terminal (or run: exec \"\$SHELL\" -l) to start using deps-cleaner."

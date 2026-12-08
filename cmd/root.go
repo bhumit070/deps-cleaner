@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
+	"os/exec"
+	"path/filepath"
 
 	"github.com/fatih/color"
 	"github.com/rodaine/table"
+	"github.com/spf13/cobra"
 )
 
 func Execute() {
@@ -18,7 +20,11 @@ func Execute() {
 }
 
 func init() {
-	loadConfigFiles()
+	// Load (and on first run download) the config only for commands that need
+	// it, so --help and --version stay offline.
+	rootCmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
+		loadConfigFiles()
+	}
 
 	rootCmd.Flags().BoolP("version", "v", false, "Prints the version")
 
@@ -26,7 +32,7 @@ func init() {
 
 	rootCmd.AddCommand(cleanDependencies)
 	cleanDependencies.Flags().BoolVarP(&skipConfirmation, "yes", "y", false, "Do not ask for confirmation before removing the dependencies")
-	cleanDependencies.Flags().BoolVarP(&isDryRun, "dry-run", "", false, "Prints all the file that will be deleted")
+	cleanDependencies.Flags().BoolVarP(&isDryRun, "dry-run", "", false, "List the directories that would be deleted, without deleting anything")
 
 	rootCmd.AddCommand(updateLocalConfig)
 
@@ -35,167 +41,154 @@ func init() {
 
 }
 
-func cleanupDir(dir string, keepTheFile bool, filesToRemove *[]string) {
-	dir, isValid := validatePath(dir, false, true)
+func cleanupDir(dir string, keepTheFile bool, filesToRemove, skipped *[]string) {
+	for dependencyFolder, enabled := range config.Deps {
+		if !enabled {
+			continue
+		}
 
-	if !isValid {
-		printError("directory " + dir + " is invalid.")
-	}
+		folderPath := filepath.Join(dir, filepath.FromSlash(dependencyFolder))
 
-	for dependencyFolder := range config.Deps {
-		folderPath := path.Join(dir, dependencyFolder)
+		info, err := os.Lstat(folderPath)
+		// Only remove real directories: never a file that happens to share the
+		// name (e.g. a "build" script, or "BUILD" on case-insensitive filesystems)
+		// and never follow a symlink.
+		if err != nil || !info.IsDir() {
+			continue
+		}
 
-		fileSystemPath, isValid := validatePath(folderPath, true, false)
-
-		if !isValid {
+		// A folder with files committed to git is source, not a disposable
+		// dependency folder (e.g. a committed vendor/ or a monorepo packages/).
+		if isTrackedByGit(folderPath) {
+			*skipped = append(*skipped, folderPath)
 			continue
 		}
 
 		if !keepTheFile {
-
-			if size, err := getDirSize(fileSystemPath); err == nil {
-				totalFreedSpace += size
+			size, _ := getDirSize(folderPath)
+			if err := os.RemoveAll(folderPath); err != nil {
+				fmt.Fprintf(os.Stderr, "\nFailed to remove %s: %v\n", folderPath, err)
+				continue
 			}
-
-			os.RemoveAll(fileSystemPath)
+			totalFreedSpace += size
 		}
 
-		*filesToRemove = append(*filesToRemove, fileSystemPath)
-
+		*filesToRemove = append(*filesToRemove, folderPath)
 	}
 }
 
-func cleanDir(dir string) map[string]string {
+var gitPath, _ = exec.LookPath("git")
+
+// isTrackedByGit reports whether the directory contains any file tracked by
+// git. If git is unavailable or the folder is not in a repository it returns false.
+func isTrackedByGit(dir string) bool {
+	if gitPath == "" {
+		return false
+	}
+	out, err := exec.Command(gitPath, "-C", dir, "ls-files", "--", ".").Output()
+	return err == nil && len(out) > 0
+}
+
+func cleanDir(dir string) {
 	totalFreedSpace = 0
-	cleanedDirs := map[string]string{}
 	dirsToClean := findAllChildDirs(dir)
 	dirsToCleanCount := len(dirsToClean)
 
 	if dirsToCleanCount <= 0 {
-		printError("Nothing to clean...")
+		exitWithMessage("Nothing to clean...")
 	}
 
 	message := "Cleaning Dirs..."
-
 	if isDryRun {
 		message = "Scanning dirs..."
 	}
 
-	var filesToRemove []string
+	var filesToRemove, skipped []string
 
 	bar := GenerateProgressBar(dirsToCleanCount, message)
-	for i := 0; i < dirsToCleanCount; i++ {
-		dir := dirsToClean[i]
-
-		cleanupDir(dir, isDryRun, &filesToRemove)
-
-		bar.Add(i + 1)
+	for _, d := range dirsToClean {
+		cleanupDir(d, isDryRun, &filesToRemove, &skipped)
+		bar.Add(1)
 	}
 	bar.Close()
 	fmt.Println()
 
+	if len(skipped) > 0 {
+		fmt.Println("\nSkipped (contains files tracked by git):")
+		for _, f := range skipped {
+			fmt.Println("  " + f)
+		}
+	}
+
 	if len(filesToRemove) <= 0 {
-		printError("Nothing to clean")
+		exitWithMessage("Nothing to clean")
 	}
 
-	if isDryRun {
-
-		headerFmt := color.New(color.FgGreen, color.Underline).SprintfFunc()
-		columnFmt := color.New(color.FgYellow).SprintfFunc()
-
-		tbl := table.New("FilePath")
-		tbl.WithHeaderFormatter(headerFmt).WithFirstColumnFormatter(columnFmt)
-
-		for i := range filesToRemove {
-			tbl.AddRow(filesToRemove[i])
-		}
-
-		fmt.Println()
-		tbl.Print()
-		fmt.Println()
-
-		promptForConfirmation("Above directories will be removed.")
-
-		for i := range filesToRemove {
-
-			if size, err := getDirSize(filesToRemove[i]); err == nil {
-				totalFreedSpace += size
-			}
-
-			os.RemoveAll(filesToRemove[i])
-		}
-
-	}
-
-	fmt.Printf("\nTotal space freed: %s\n", formatBytes(totalFreedSpace))
-
-	return cleanedDirs
-}
-
-func updateLocalConfigurationWithRemoteConfig() {
-	configFilePath := generateConfigPaths()
-	downloadConfigFile(config.RemoteConfigURL, configFilePath)
-}
-
-func updateValuesInLocalConfig(args []string) {
-
-	var configKey, key string
-
-	if len(args) >= 1 {
-		configKey = args[0]
-	}
-
-	if len(args) >= 2 {
-		key = args[1]
-	}
-
-	isConfigValueChanged := false
-
-	if configKey == "" || key == "" {
-		printError("values are missing to add value to config")
-	}
-
-	if enumValue == "add" {
-
-		if configKey == "deps" {
-			config.Deps[key] = true
-			isConfigValueChanged = true
-		}
-
-		if configKey == "ignore" {
-			config.Ignore[key] = true
-			isConfigValueChanged = true
-		}
-
-	} else if enumValue == "remove" {
-
-		if configKey == "deps" {
-			delete(config.Deps, key)
-			isConfigValueChanged = true
-		}
-
-		if configKey == "ignore" {
-			delete(config.Ignore, key)
-			isConfigValueChanged = true
-		}
-	}
-
-	if !isConfigValueChanged {
+	if !isDryRun {
+		fmt.Printf("\nTotal space freed: %s\n", formatBytes(totalFreedSpace))
 		return
 	}
 
+	// Dry run: report only, never delete.
+	headerFmt := color.New(color.FgGreen, color.Underline).SprintfFunc()
+	columnFmt := color.New(color.FgYellow).SprintfFunc()
+
+	tbl := table.New("FilePath", "Size")
+	tbl.WithHeaderFormatter(headerFmt).WithFirstColumnFormatter(columnFmt)
+
+	var totalSize int64
+	for _, f := range filesToRemove {
+		size, _ := getDirSize(f)
+		totalSize += size
+		tbl.AddRow(f, formatBytes(size))
+	}
+
+	fmt.Println()
+	tbl.Print()
+	fmt.Printf("\n%d directories would be removed, freeing %s. Nothing was deleted (dry run).\n", len(filesToRemove), formatBytes(totalSize))
+}
+
+func updateLocalConfigurationWithRemoteConfig() error {
+	return downloadConfigFile(config.RemoteConfigURL, generateConfigPaths())
+}
+
+func updateValuesInLocalConfig(args []string) {
+	configKey, key := args[0], args[1]
+
+	var target map[string]bool
+	switch configKey {
+	case "deps":
+		target = config.Deps
+	case "ignore":
+		target = config.Ignore
+	default:
+		printError(fmt.Sprintf("unknown config key %q, expected \"deps\" or \"ignore\"", configKey))
+	}
+
+	switch enumValue {
+	case "add":
+		target[key] = true
+	case "remove":
+		if !target[key] {
+			exitWithMessage(fmt.Sprintf("%q is not in %s, nothing to remove.", key, configKey))
+		}
+		// Keep the key as false (instead of deleting it) so that a later
+		// update:config does not add it back from the remote config.
+		target[key] = false
+	default:
+		printError(fmt.Sprintf("invalid action %q, expected one of %v", enumValue, allowedValuesInLocalUpdate))
+	}
+
 	configFilePath := generateConfigPaths()
 
-	outFile, err := os.Create(configFilePath)
+	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
-		printError("Failed to load config file")
-	}
-	defer outFile.Close()
-
-	encoder := json.NewEncoder(outFile)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(config); err != nil {
-		printError("Failed to save the file.")
+		printError("Failed to encode config: " + err.Error())
 	}
 
+	if err := os.WriteFile(configFilePath, append(data, '\n'), 0o644); err != nil {
+		printError("Failed to save config file: " + err.Error())
+	}
+
+	fmt.Printf("Config updated: %s %q in %s.\n", enumValue, key, configKey)
 }

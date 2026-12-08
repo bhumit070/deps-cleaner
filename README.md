@@ -12,8 +12,8 @@ Let's be real—your disk is probably full of junk. You've cloned all those repo
 
 ## Tasks
 
-- [ ] Add dry run flag to check which files will be deleted.
-- [ ] Add file or folder to config list, from cli.
+- [x] Add dry run flag to check which files will be deleted.
+- [x] Add file or folder to config list, from cli.
 
 ## Inspiration
 
@@ -23,17 +23,35 @@ I first thought of making a tool like `np-kill` just for node_modules, but then 
 
 ## Installation
 
-- If you are on `mac` or `linux` run the below command.
-- On windows download `deps-cleaner.exe` from [latest release](https://github.com/bhumit070/deps-cleaner/releases/latest) and you have to run the cli from that path.
+### macOS / Linux
 
 ```bash
-curl https://raw.githubusercontent.com/bhumit070/deps-cleaner/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bhumit070/deps-cleaner/main/install.sh | bash
 ```
+
+Installs to `~/.deps-cleaner` and adds it to your `PATH` (zsh, bash, fish, or `~/.profile`).
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/bhumit070/deps-cleaner/main/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\deps-cleaner` and adds it to your user `PATH`. No administrator rights needed.
+
+You can also download a binary from the [latest release](https://github.com/bhumit070/deps-cleaner/releases/latest).
 
 ## Usage
 
 | Command | Description                                                                                                                                         |
 | :------ | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
 | clean   | This is main command that will clean all folders from given folder ( by default it will use current directory but you can pass other directory too) |
+| config  | Add or remove an entry in your local config, e.g. `deps-cleaner config --action add deps .terraform` |
+| update:config | Merge the latest remote config into your local config (`~/.config/deps-cleaner/config.json`) |
+
+- `clean --dry-run` lists the directories that would be removed (with sizes) without deleting anything.
+- `clean -y` skips the confirmation prompt.
+- Dependency folders that contain files tracked by git (e.g. a committed `vendor/`) are never removed.
+- `config --action remove` keeps the entry as `false` so `update:config` does not add it back.
 
 - To get more info about any command just add `-h` after any command it will print info about it.
